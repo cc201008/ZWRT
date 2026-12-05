@@ -115,7 +115,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +...
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/phy/zte,zx279133-uni-serdes.yaml
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,94 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -143,7 +143,19 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +      - zte,zx279133-uni-serdes
 +
 +  reg:
-+    maxItems: 1
++    minItems: 1
++    maxItems: 2
++
++  reg-names:
++    items:
++      - const: serdes
++      - const: topcrm-mode
++
++  zte,topcrm:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description:
++      Phandle to the TOPCRM syscon for the Uni SerDes PLL latch strobes that
++      select the shared PLL mode words (OEM plat_132.ko uni_pll_cfg()).
 +
 +  clocks:
 +    items:
@@ -186,7 +198,9 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +
 +    phy@16100000 {
 +        compatible = "zte,zx279133-uni-serdes";
-+        reg = <0x16100000 0x100000>;
++        reg = <0x16100000 0x100000>, <0x10e100c0 0x8>;
++        reg-names = "serdes", "topcrm-mode";
++        zte,topcrm = <&topcrm>;
 +        clocks = <&topcrm ZX279133_TOPCRM_CLK_UNI_SERDES_PCLK>,
 +                 <&topcrm ZX279133_TOPCRM_CLK_UNI_SERDES_50M>;
 +        clock-names = "pclk", "ref50m";
@@ -702,7 +716,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,682 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 internal Uni SerDes PHY.
@@ -718,12 +732,14 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +#include <linux/delay.h>
 +#include <linux/io.h>
 +#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/phy.h>
 +#include <linux/phy/phy.h>
 +#include <linux/platform_device.h>
++#include <linux/regmap.h>
 +#include <linux/reset.h>
 +
 +#define ZX279133_UNI_SERDES_PROFILE_WORDS	49
@@ -759,6 +775,22 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +#define ZX279132_UNI_SERDES_LANE1_EN_MASK	GENMASK(7, 6)
 +#define ZX279132_UNI_SERDES_STEP_US		1000
 +#define ZX279132_UNI_SERDES_CDR_WAIT_US		20000
++/*
++ * ZX279133 Uni SerDes PLL: OEM plat_132.ko:uni_pll_cfg() programs the TX
++ * PLL through the TOPCRM shared mode words (0xc0/0xc4, see the PON SerDes)
++ * using the Uni SerDes own latch strobes: +0x04 before staging, +0x0c
++ * (CLK_MUX_3) twice after the CFG1 read-back.  The 10G modes (<= 2) stage
++ * both pairs; the boot loader leaves 0x40202054/0x042673e2 latched, which
++ * differs from the second pair in CFG1 bits 27/25/0.
++ */
++#define ZX279133_TOPCRM_UNI_PLL_CFG0		0x00
++#define ZX279133_TOPCRM_UNI_PLL_CFG1		0x04
++#define ZX279133_TOPCRM_UNI_PLL_STROBE		0x04
++#define ZX279133_TOPCRM_UNI_PLL_TRIGGER		0x0c
++#define ZX279133_UNI_PLL_CFG0_10G_A		0x00202855
++#define ZX279133_UNI_PLL_CFG1_10G_A		0x0a000000
++#define ZX279133_UNI_PLL_CFG0_10G_B		0x20202054
++#define ZX279133_UNI_PLL_CFG1_10G_B		0x0a2673e3
 +
 +struct zx279133_uni_serdes {
 +	struct device *dev;
@@ -773,6 +805,12 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	bool is_zx279132;
 +	bool mode_changed;
 +	bool powered;
++	/* ZX279133 only: TOPCRM shared PLL mode words + Uni latch strobes. */
++	struct regmap *topcrm;
++	void __iomem *topcrm_mode;
++	bool pll_configured;
++	u32 saved_pll_cfg0;
++	u32 saved_pll_cfg1;
 +};
 +
 +static inline u32 zx279132_uni_lane_off(const struct zx279133_uni_serdes *priv)
@@ -901,6 +939,74 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	      ZX279132_UNI_SERDES_PROFILE_WORDS);
 +static_assert(ARRAY_SIZE(zx279132_uni_10g_profile) ==
 +	      ZX279132_UNI_SERDES_PROFILE_WORDS);
++
++static int zx279133_uni_serdes_pll_rw(struct zx279133_uni_serdes *priv,
++					       unsigned int reg)
++{
++	u32 val;
++	int ret;
++
++	ret = regmap_read(priv->topcrm, reg, &val);
++	if (ret)
++		return ret;
++	return regmap_write(priv->topcrm, reg, val);
++}
++
++/* One OEM uni_pll_cfg() stage: strobe, stage the pair, read CFG1 back,
++ * then two read/write cycles on the trigger register.
++ */
++static int zx279133_uni_serdes_pll_stage(struct zx279133_uni_serdes *priv,
++					 u32 cfg0, u32 cfg1)
++{
++	int ret;
++
++	ret = zx279133_uni_serdes_pll_rw(priv, ZX279133_TOPCRM_UNI_PLL_STROBE);
++	if (ret)
++		return ret;
++	writel(cfg0, priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG0);
++	writel(cfg1, priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG1);
++	writel(readl(priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG1),
++	       priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG1);
++	ret = zx279133_uni_serdes_pll_rw(priv, ZX279133_TOPCRM_UNI_PLL_TRIGGER);
++	if (ret)
++		return ret;
++	return zx279133_uni_serdes_pll_rw(priv, ZX279133_TOPCRM_UNI_PLL_TRIGGER);
++}
++
++static int zx279133_uni_serdes_configure_pll(struct zx279133_uni_serdes *priv)
++{
++	int ret;
++
++	if (!priv->topcrm_mode || !priv->topcrm)
++		return 0;
++	if (priv->interface != PHY_INTERFACE_MODE_10GBASER &&
++	    priv->interface != PHY_INTERFACE_MODE_USXGMII)
++		return 0;
++
++	if (!priv->pll_configured) {
++		priv->saved_pll_cfg0 =
++			readl(priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG0);
++		priv->saved_pll_cfg1 =
++			readl(priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG1);
++		priv->pll_configured = true;
++	}
++
++	ret = zx279133_uni_serdes_pll_stage(priv, ZX279133_UNI_PLL_CFG0_10G_A,
++					    ZX279133_UNI_PLL_CFG1_10G_A);
++	if (ret)
++		return ret;
++	return zx279133_uni_serdes_pll_stage(priv, ZX279133_UNI_PLL_CFG0_10G_B,
++					    ZX279133_UNI_PLL_CFG1_10G_B);
++}
++
++static void zx279133_uni_serdes_restore_pll(struct zx279133_uni_serdes *priv)
++{
++	if (!priv->pll_configured)
++		return;
++	writel(priv->saved_pll_cfg0, priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG0);
++	writel(priv->saved_pll_cfg1, priv->topcrm_mode + ZX279133_TOPCRM_UNI_PLL_CFG1);
++	priv->pll_configured = false;
++}
 +
 +static int zx279133_uni_serdes_reset_pulse(struct zx279133_uni_serdes *priv)
 +{
@@ -1091,6 +1197,10 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +				   ZX279132_UNI_SERDES_READY_MASK,
 +				   1000, ZX279132_UNI_SERDES_CDR_WAIT_US);
 +	} else {
++		ret = zx279133_uni_serdes_configure_pll(priv);
++		if (ret)
++			goto err_disable_clocks;
++
 +		zx279133_uni_serdes_write_profile(priv);
 +		status = readl(priv->serdes + ZX279133_UNI_SERDES_MODE_CTRL);
 +		writel(status | ZX279133_UNI_SERDES_ENABLE,
@@ -1152,6 +1262,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +
 +err_disable_clocks:
 +	zx279133_uni_serdes_disable_hw(priv);
++	zx279133_uni_serdes_restore_pll(priv);
 +	clk_bulk_disable_unprepare(ARRAY_SIZE(priv->clocks), priv->clocks);
 +	priv->powered = false;
 +out_unlock:
@@ -1166,6 +1277,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	mutex_lock(&priv->lock);
 +	if (priv->powered) {
 +		zx279133_uni_serdes_disable_hw(priv);
++		zx279133_uni_serdes_restore_pll(priv);
 +		clk_bulk_disable_unprepare(ARRAY_SIZE(priv->clocks), priv->clocks);
 +		priv->powered = false;
 +	}
@@ -1217,6 +1329,27 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	if (IS_ERR(priv->serdes))
 +		return PTR_ERR(priv->serdes);
 +
++	/*
++	 * ZX279133: the Uni SerDes TX PLL is latched from the TOPCRM shared
++	 * mode words through its own strobes (OEM uni_pll_cfg()).  Both the
++	 * mode-word window and the syscon are optional so ZX279132 boards
++	 * with a single register window keep probing.
++	 */
++	if (!priv->is_zx279132 &&
++	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "topcrm-mode")) {
++		priv->topcrm_mode =
++			devm_platform_ioremap_resource_byname(pdev, "topcrm-mode");
++		if (IS_ERR(priv->topcrm_mode))
++			return PTR_ERR(priv->topcrm_mode);
++		priv->topcrm = syscon_regmap_lookup_by_phandle(dev->of_node,
++							       "zte,topcrm");
++		if (IS_ERR(priv->topcrm)) {
++			dev_info(priv->dev,
++				 "no zte,topcrm syscon, Uni SerDes PLL latch left to firmware\n");
++			priv->topcrm = NULL;
++		}
++	}
++
 +	priv->clocks[0].id = "pclk";
 +	priv->clocks[1].id = "ref50m";
 +	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(priv->clocks), priv->clocks);
@@ -1265,3 +1398,4 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +
 +MODULE_DESCRIPTION("ZTE ZX279133 internal Uni SerDes PHY");
 +MODULE_LICENSE("GPL");
++

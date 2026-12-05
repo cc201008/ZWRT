@@ -581,13 +581,16 @@
 
 		uni_serdes: phy@16100000 {
 			compatible = "zte,zx279133-uni-serdes";
-			reg = <0x0 0x16100000 0x0 0x100000>;
+			reg = <0x0 0x16100000 0x0 0x100000>,
+			      <0x0 0x10e100c0 0x0 0x8>;
+			reg-names = "serdes", "topcrm-mode";
 			clocks = <&topcrm ZX279133_TOPCRM_CLK_UNI_SERDES_PCLK>,
 					 <&topcrm ZX279133_TOPCRM_CLK_UNI_SERDES_50M>;
 			clock-names = "pclk", "ref50m";
 			resets = <&local_reset ZX279133_LOCAL_RESET_UNI_SERDES_RX>,
 				 <&local_reset ZX279133_LOCAL_RESET_UNI_SERDES_TX>;
 			reset-names = "rx", "tx";
+			zte,topcrm = <&topcrm>;
 			#phy-cells = <0>;
 			status = "disabled";
 		};
