@@ -136,11 +136,11 @@ TARGET_DEVICES += zte_g7615
 define Device/zte_g7615av5
   $(Device/zte-xgpon-onu-nand-ubi)
   DEVICE_VENDOR := ZTE
-  DEVICE_MODEL := G7615AV5
+  DEVICE_MODEL := ZXHN G7615AV5
   DEVICE_DTS := zx279133-zte-g7615av5
   KERNEL_SIZE := 16384k
   # Only the board-level compatible: a SoC-level "zte,zx279133" here would
   # make this image acceptable on every other ZX279133 board.
-  SUPPORTED_DEVICES += zte,g7615av5
+  SUPPORTED_DEVICES += zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5
