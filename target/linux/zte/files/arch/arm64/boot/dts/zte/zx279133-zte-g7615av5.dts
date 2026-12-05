@@ -88,10 +88,25 @@
 			debounce-interval = <60>;
 		};
 	};
+
+	/*
+	 * 2.5G jack (RTL8226B, ZTE rebadge "ZX279051"-class) = XMAC3 on the
+	 * ZX279201A mini-OLT companion; the companion bridge driver owns the
+	 * lane (see &nppt below), the old bring-up node is gone.
+	 */
+
 };
 
 &mdio0 {
 	status = "okay";
+
+	/* G7615AV5 PHY_RST = GPIO16 = gpio1.0, active-low (vendor board table
+	 * g7615av5_gpio_map_tbl[0x31]); gpio0.8 here would be i2c0 SDA.
+	 * Reset at bus level so mdiobus_register() releases the RTL8221B before
+	 * probing C45 addr 1, matching F7005MV3's phylib pattern. */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
 
 	/* RTL8226B (RTL8221B-class C45 PHY) at MDIO0 PHY1.
 	 * Vendor dmesg: "xmac0 type rlt8226, xmac_phy_id[0] 1". */
@@ -107,9 +122,18 @@
 	status = "disabled";
 };
 
+/*
+ * The 2.5G jack (RTL8226B @ MDIO0 addr 1) hangs its SerDes on the
+ * ZX279201A companion (XMAC3/SerDes3), reached over SSP0 by the
+ * zx279201 bridge driver.  The nppt conduit (9132 10G port) is the
+ * CPU-side end of the companion's backbone.
+ */
 &nppt {
 	label = "lan1";
 	phy-handle = <&rtl8221b>;
+	zte,zx279201-bridge;
+	/* Vendor DT: the companion child is spi-cpha only => mode 1. */
+	zte,zx279201-spi-mode = <1>;
 };
 
 &direct_ge_ports {
@@ -225,6 +249,7 @@
 &pcie1 {
 	status = "okay";
 };
+
 
 &woe {
 	memory-region = <&woe_ddr_reserved>;

@@ -1,0 +1,119 @@
+--- a/drivers/net/ethernet/zte/zx279133-zx279201.c
++++ b/drivers/net/ethernet/zte/zx279133-zx279201.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/capability.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/io.h>
+@@ -19,9 +20,11 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/phy.h>
++#include <linux/string.h>
+ #include <linux/sysfs.h>
+ 
+ #include "zx279133.h"
++#include "zx279201-olt-regs.h"
+ 
+ /* ZTE ZX279133 SSP0 (SPI0) controller at 0x14f05000 (ZTE SSP v1.04). */
+ #define ZX279133_SSP0_BASE		0x14f05000UL
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279201-olt-regs.h
+@@ -0,0 +1,94 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * ZTE ZX279201 ("HOL V2 mini-olt", chip_id 0x201d0000) FTTR Mini-OLT
++ * SPI-addressed register definitions.
++ *
++ * All addresses below are 25-bit SPI word addresses passed directly into
++ * zx279201_reg_{read,write,modify}_locked() over ZX279133 SSP0 (0x14f05000),
++ * matching the 2-frame SPI framing: cmd = ((addr & 0x1ffffff) << 7) | rw.
++ *
++ * Sources verified against OEM bspdriver.ko, UX3326S.ko, peripheral.ko,
++ * plat_132.ko, libminiolt.so, and xpondrvARM32.bin (ZTE ZXEN G100S-17N3).
++ */
++#ifndef _ZX279201_OLT_REGS_H
++#define _ZX279201_OLT_REGS_H
++
++#include <linux/bits.h>
++
++/* ---------------------------------------------------------------------------
++ * TOP / System Control & Status (0x000000..0x0044ff)
++ * ------------------------------------------------------------------------- */
++#define ZX279201_REG_MINIOLT_STATUS	0x000000U /* CM_GET_PONDRV_MiniOlt_Status */
++#define ZX279201_REG_PON_IRQ_MASK	0x000003U
++#define ZX279201_REG_PON_IRQ_STA	0x000004U
++#define ZX279201_REG_INIT_STA		0x000005U /* pub/p0/lb_pub init_done */
++#define ZX279201_REG_SERDES_RST_STATE	0x000009U
++#define ZX279201_REG_OPTICAL_STATE	0x00000aU /* pon_absent / pon_fault */
++#define ZX279201_REG_CHIP_UID0		0x000010U /* 96-bit Chip UID [31:0] */
++#define ZX279201_REG_CHIP_UID1		0x000011U /* 96-bit Chip UID [63:32] */
++#define ZX279201_REG_CHIP_UID2		0x000012U /* 96-bit Chip UID [95:64] */
++
++/*
++ * ZX279201 internal 8-bit GPIO bank (stock virtual GPIOs 136..143, 0x88..0x8f):
++ *  - 0x000038 bits [23:16]: direction (0 = output, 1 = input)
++ *  - 0x000038 bits  [7:0] : output latch value
++ *  - 0x00003c bits  [7:0] : input pad sample value
++ */
++#define ZX279201_REG_GPIO_DIR_OUT	0x000038U
++#define ZX279201_REG_GPIO_IN		0x00003cU
++#define ZX279201_GPIO_DIR_BIT(pin)	BIT(16U + ((pin) & 0x7U))
++#define ZX279201_GPIO_DATA_BIT(pin)	BIT((pin) & 0x7U)
++
++/* Verified G100S-17N3 (vid=14) ZX279201 virtual GPIO assignments */
++#define ZX279201_GPIO_PON_ABS_SFP	2U /* raw 138 (0x8a), input */
++#define ZX279201_GPIO_BOB_CHIP_RESET	6U /* raw 142 (0x8e), output, active-low */
++
++/* Mini-OLT downstream optical laser TXDisable control */
++#define ZX279201_REG_MINIOLT_TX_DIS	0x004400U /* CM_GET_PONDRV_MiniOlt_TXDisable */
++#define ZX279201_MINIOLT_TX_DIS_BIT	BIT(0)    /* 1 = laser OFF, 0 = laser ON */
++
++/* ---------------------------------------------------------------------------
++ * Die Temperature Sensor / eFuse (0x010014, 0x021000..0x021010)
++ * Note: Read-only raw register readback until CM_GET_PONDRV_MiniOlt_Temp
++ * ADC-to-C conversion polynomial is verified from libminiolt.so disassembly.
++ * ------------------------------------------------------------------------- */
++#define ZX279201_REG_EFUSE_TEMP_CAL	0x010014U
++#define ZX279201_REG_TEMP_TRIG		0x021000U
++#define ZX279201_REG_TEMP_CAL_LOAD	0x021004U
++#define ZX279201_REG_TEMP_ADC_RAW	0x021010U
++
++/* ---------------------------------------------------------------------------
++ * Phase 2 P2MP PON OLT MAC / PUB / BRIDGE / PON SerDes Blocks (Reference)
++ * ------------------------------------------------------------------------- */
++/* Multi-mode P2MP PON OLT MAC (GREG, GPON_URX_SYM, GPON_DTX, XGPON, TDBA/ODBA) */
++#define ZX279201_OLT_MAC_BASE		0x030000U
++#define ZX279201_OLT_MAC_END		0x030d57U
++#define ZX279201_OLT_RSSI_TRIG		0x03022dU
++#define ZX279201_OLT_RSSI_TRIG_BUSY	BIT(31)
++#define ZX279201_OLT_RSSI_TRIG_CMD(slot) \
++	(0xc100002bU | ((((u32)(slot)) & 0xffU) << 8))
++
++/* PUB / URSM (GEM / XGEM segmentation & reassembly) */
++#define ZX279201_PUB_URSM_BASE		0x040000U
++
++/* BRIDGE (4-TPID 10GBASE-R backbone mux: 0x0701/0x0702/0x0703/0x0704) */
++#define ZX279201_BRIDGE_BASE		0x050000U
++#define ZX279201_BRIDGE_OMCI_CFG0	0x050002U
++#define ZX279201_BRIDGE_ETH_CFG_END	0x050006U
++
++#define ZX279201_TPID_OMCI		0x0701U /* mini-olt G.988 OMCI wrapper */
++#define ZX279201_TPID_FTTR_ETH		0x0702U /* FTTR subscriber Ethernet + GEM */
++#define ZX279201_TPID_LAN25G		0x0703U /* 2.5GbE copper RJ45 (lan1) */
++#define ZX279201_TPID_LCBUS		0x0704U /* control / loopback (lcbus) */
++
++/* Downstream FTTR PON SerDes (GPON-SYM 2.5G/2.5G, 86-word mode_gpon_syn_cfg_201) */
++#define ZX279201_PON_SERDES_BASE	0x060000U
++#define ZX279201_PON_SERDES_MODE_CTRL	(ZX279201_PON_SERDES_BASE + 0x0054U)
++#define ZX279201_PON_SERDES_PLL_STS	(ZX279201_PON_SERDES_BASE + 0x00d0U)
++#define ZX279201_PON_SERDES_RX_STS	(ZX279201_PON_SERDES_BASE + 0x00e4U)
++
++/* ZX279201 XMAC blocks (0x090000 = 10G backbone, 0x0a0000 = 2.5G/1G copper) */
++#define ZX279201_XMAC_BACKBONE_BASE	0x090000U
++#define ZX279201_XMAC_COPPER_BASE	0x0a0000U
++
++#endif /* _ZX279201_OLT_REGS_H */
