@@ -95,6 +95,41 @@
 	 * lane (see &nppt below), the old bring-up node is gone.
 	 */
 
+	/*
+	 * Front-panel LED shift register (OEM ex_led_action_temp()).  The
+	 * panel has more LEDs than the SoC has spare pins, so the bits are
+	 * shifted out of three lines LSB first and latched.  GPIO numbers use
+	 * the OEM bank*16+line rule; the bit-to-LED map was measured on
+	 * hardware and all visible LEDs are verified.
+	 * The OEM output-enable line is gpio0 line0, which this board already
+	 * uses as the reset button, so it is left alone for now.
+	 */
+	panel_leds: panel-leds {
+		compatible = "zte,zx279133-led-sr";
+		data-gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>;
+		clock-gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
+		latch-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+		num-leds = <16>;
+
+		/* Active-low 16-bit shift register; bit map measured on hardware. */
+		led@0 {
+			reg = <0>;
+			label = "green:usb";
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+		};
+		led@1 { reg = <1>; label = "green:wps"; };
+		led@2 { reg = <2>; label = "green:wlan"; };
+		led@3 { reg = <3>; label = "green:lan4"; };
+		led@4 { reg = <4>; label = "green:phone"; };
+		led@5 { reg = <5>; label = "green:lan3"; };
+		led@8 { reg = <8>; label = "green:pon"; };
+		led@9 { reg = <9>; label = "red:los"; };
+		led@10 { reg = <10>; label = "green:net"; };
+		led@11 { reg = <11>; label = "green:fttr"; };
+		led@12 { reg = <12>; label = "green:lan1"; };
+		led@13 { reg = <13>; label = "green:lan2"; };
+	};
 };
 
 &mdio0 {
