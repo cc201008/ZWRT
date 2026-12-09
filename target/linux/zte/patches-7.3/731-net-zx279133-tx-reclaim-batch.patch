@@ -1,0 +1,49 @@
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -82,6 +82,15 @@
+ #define ZX279133_LAN_VID		62
+ #define ZX279133_LAN_MAX_MTU		(ZX279133_MAX_MTU + VLAN_HLEN)
+ #define ZX279133_TX_RECLAIM_DELAY_MS	10
++/*
++ * TX completion is polled with a blocking MMIO read of the done register.
++ * Reading it for every frame costs a bus round-trip per packet and, because
++ * the read is done under the global tx_lock, makes a second TX queue spin on
++ * the lock for the whole round-trip.  Accumulate completions and poll in
++ * batches instead; the low-water mark keeps BQL from stopping the queue.
++ */
++#define ZX279133_TX_RECLAIM_BATCH	16
++#define ZX279133_TX_RECLAIM_LOW_WATER	6144
+ #define ZX279133_MAX_PHYS_PORTS		4
+ #define ZX279133_ZX201_TAG_LEN		4
+ #define ZX279133_ZX201_TAG_TPID		0x0703U
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -440,16 +440,19 @@
+ 
+ 	spin_lock_bh(&eth->tx_lock);
+ 	/*
+-	 * Reclaim on every send, not only when the ring is about to overflow.
+-	 * TX completion is otherwise polled only at the end of an RX NAPI run
+-	 * or from the 10 ms reclaim work (HZ=100 makes 10 ms its floor), so a
+-	 * TX-only flow - UDP with no returning ACKs - is throttled to roughly
+-	 * (BQL in-flight limit) / 10 ms, and TCP TX stalls whenever BQL stops
+-	 * the queue.  Reclaiming here keeps the in-flight window small, lets
+-	 * DQL observe timely completions and removes the dependency on
+-	 * inbound traffic.
++	 * Poll TX completion in batches.  The done-register read is a blocking
++	 * MMIO and the device normally finishes a frame before the next one is
++	 * queued, so reading it for every send buys nothing but costs a bus
++	 * round-trip per packet while holding tx_lock.  Reclaim when enough
++	 * slots accumulated, or when BQL is close to stopping the queue; the
++	 * low-water check keeps the in-flight window small enough for DQL, so
++	 * netdev_tx_completed_queue() still observes the queue drain and the
++	 * queue is not left XOFF'ed.  The RX NAPI path and the reclaim work
++	 * item reap the tail of a burst.
+ 	 */
+-	if (likely(tx->pending))
++	if (likely(tx->pending) &&
++	    (tx->pending >= ZX279133_TX_RECLAIM_BATCH ||
++	     dql_avail(&txq->dql) < ZX279133_TX_RECLAIM_LOW_WATER))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
+ 		netif_stop_subqueue(ndev, queue);
